@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  OpenJarvis connects to the user's self-hosted `jarvis serve` instance,
+  which commonly runs on localhost, Android emulator loopback (10.0.2.2),
+  or a trusted LAN / Tailscale HTTP address. HTTPS is always preferred
+  for remote hosts.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
