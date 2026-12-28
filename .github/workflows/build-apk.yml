@@ -28,7 +28,7 @@ jobs:
         with:
           accept-android-sdk-licenses: "true"
           log-accepted-android-sdk-licenses: "false"
-          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1"
 
       - name: Verify Android SDK environment
         run: |
@@ -37,6 +37,15 @@ jobs:
           test -n "${ANDROID_HOME:-}"
           test -d "${ANDROID_HOME}/platforms/android-35"
           test -d "${ANDROID_HOME}/build-tools/35.0.0"
+          test -d "${ANDROID_HOME}/ndk/27.2.12479018"
+          test -d "${ANDROID_HOME}/cmake/3.22.1"
+
+      - name: Checkout llama.cpp v1.2.0 for ARM64 on-device runtime
+        run: |
+          rm -rf third_party/llama.cpp
+          mkdir -p third_party
+          git clone --depth 1 --branch v1.2.0 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp
+          test -f third_party/llama.cpp/CMakeLists.txt
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -49,11 +58,14 @@ jobs:
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon
 
-      - name: Verify Debug APK
+      - name: Verify Debug APK and ARM64 native runtime
         run: |
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           test -f "$APK_PATH"
           ls -lh "$APK_PATH"
+          echo "Checking packaged native libraries:"
+          unzip -l "$APK_PATH" | grep "lib/arm64-v8a/"
+          unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libopenjarvis_llama.so"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -69,9 +81,12 @@ jobs:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'latest' }}
           name: ${{ startsWith(github.ref, 'refs/tags/v') && format('OpenJarvis Android {0}', github.ref_name) || 'OpenJarvis Android (Latest Debug APK)' }}
           body: |
-            Automated build of the native OpenJarvis Android app (Kotlin, Jetpack Compose, Material 3, MVVM).
+            Automated build of the native OpenJarvis Android app (Kotlin, Jetpack Compose, Material 3, MVVM) with:
+            - Original OpenJarvis features (Chat, Dashboard, Data Sources, Agents, Logs, Settings, Get Started)
+            - Official Google OAuth 2.0 (PKCE) & Gmail API v1 integration
+            - Embedded ARM64 `llama.cpp` v1.2.0 native runtime (`libopenjarvis_llama.so`) for offline Qwen2.5-0.5B-Instruct GGUF inference
 
-            Download `app-debug.apk` below to install on Android 8.0+ (API 26+).
+            Download `app-debug.apk` below to install on Android 8.0+ (API 26+, ARM64 recommended for local AI).
           files: app/build/outputs/apk/debug/app-debug.apk
           prerelease: true
           fail_on_unmatched_files: true

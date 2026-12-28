@@ -33,9 +33,11 @@ import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.LightMode
+import androidx.compose.material.icons.outlined.Mail
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.OfflineBolt
 import androidx.compose.material.icons.outlined.RocketLaunch
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
@@ -79,6 +81,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import edu.stanford.openjarvis.android.R
+import edu.stanford.openjarvis.android.data.model.ChatMode
 import edu.stanford.openjarvis.android.data.model.ThemeMode
 import edu.stanford.openjarvis.android.ui.components.ApprovalsDialog
 import edu.stanford.openjarvis.android.ui.components.HudBackdrop
@@ -92,6 +95,8 @@ import edu.stanford.openjarvis.android.ui.screens.ChatScreen
 import edu.stanford.openjarvis.android.ui.screens.DashboardScreen
 import edu.stanford.openjarvis.android.ui.screens.DataSourcesScreen
 import edu.stanford.openjarvis.android.ui.screens.GetStartedScreen
+import edu.stanford.openjarvis.android.ui.screens.GoogleGmailScreen
+import edu.stanford.openjarvis.android.ui.screens.LocalAiScreen
 import edu.stanford.openjarvis.android.ui.screens.LogsScreen
 import edu.stanford.openjarvis.android.ui.screens.SettingsScreen
 import edu.stanford.openjarvis.android.ui.theme.OpenJarvisTheme
@@ -100,6 +105,8 @@ import kotlinx.coroutines.launch
 
 enum class AppRoute(val label: String, val icon: ImageVector) {
     CHAT("Chat", Icons.Outlined.ChatBubbleOutline),
+    LOCAL_AI("Local AI", Icons.Outlined.OfflineBolt),
+    GMAIL("Google & Gmail", Icons.Outlined.Mail),
     DASHBOARD("Dashboard", Icons.Outlined.BarChart),
     DATA_SOURCES("Data Sources", Icons.Outlined.Storage),
     AGENTS("Agents", Icons.Outlined.SmartToy),
@@ -191,25 +198,36 @@ fun OpenJarvisShell(viewModel: OpenJarvisViewModel) {
                             .border(1.dp, colors.border, RoundedCornerShape(10.dp))
                             .clickable {
                                 scope.launch { drawerState.close() }
-                                viewModel.setModelPickerOpen(true)
+                                if (state.localAi.chatMode == ChatMode.SERVER) {
+                                    viewModel.setModelPickerOpen(true)
+                                } else {
+                                    currentRoute = AppRoute.LOCAL_AI
+                                }
                             }
                             .padding(horizontal = 12.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        if (state.modelsLoading) {
+                        if (state.modelsLoading && state.localAi.chatMode == ChatMode.SERVER) {
                             CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = colors.accent)
                         } else {
-                            Icon(Icons.Outlined.Memory, null, tint = if (state.deepResearch) colors.accent else colors.textSecondary, modifier = Modifier.size(15.dp))
+                            Icon(
+                                if (state.localAi.chatMode == ChatMode.LOCAL_DEVICE) Icons.Outlined.OfflineBolt else Icons.Outlined.Memory,
+                                null,
+                                tint = if (state.deepResearch || state.localAi.chatMode != ChatMode.SERVER) colors.accent else colors.textSecondary,
+                                modifier = Modifier.size(15.dp),
+                            )
                         }
                         Text(
                             text = when {
+                                state.localAi.chatMode == ChatMode.LOCAL_DEVICE -> "${state.localAi.selectedSpec.displayName} (Offline)"
+                                state.localAi.chatMode == ChatMode.LOCAL_TERMUX -> "Termux llama-server"
                                 state.deepResearch -> "Deep Research"
                                 state.selectedModel.isNotBlank() -> state.selectedModel
                                 !state.serverInfo?.model.isNullOrBlank() -> state.serverInfo!!.model
                                 else -> "Select model"
                             },
-                            color = if (state.deepResearch) colors.accent else colors.text,
+                            color = if (state.deepResearch || state.localAi.chatMode != ChatMode.SERVER) colors.accent else colors.text,
                             fontSize = 12.5.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -374,7 +392,13 @@ fun OpenJarvisShell(viewModel: OpenJarvisViewModel) {
                             modifier = Modifier
                                 .weight(1f)
                                 .clickable {
-                                    if (currentRoute == AppRoute.CHAT) viewModel.setModelPickerOpen(true)
+                                    if (currentRoute == AppRoute.CHAT) {
+                                        if (state.localAi.chatMode == ChatMode.SERVER) {
+                                            viewModel.setModelPickerOpen(true)
+                                        } else {
+                                            currentRoute = AppRoute.LOCAL_AI
+                                        }
+                                    }
                                 },
                         ) {
                             Text(
@@ -387,11 +411,13 @@ fun OpenJarvisShell(viewModel: OpenJarvisViewModel) {
                             if (currentRoute == AppRoute.CHAT) {
                                 Text(
                                     text = when {
+                                        state.localAi.chatMode == ChatMode.LOCAL_DEVICE -> "${state.localAi.selectedSpec.displayName} (Offline)"
+                                        state.localAi.chatMode == ChatMode.LOCAL_TERMUX -> "Termux llama-server"
                                         state.deepResearch -> "Deep Research"
                                         state.selectedModel.isNotBlank() -> state.selectedModel
                                         else -> "Tap to choose model"
                                     },
-                                    color = if (state.deepResearch) colors.accent else colors.textTertiary,
+                                    color = if (state.deepResearch || state.localAi.chatMode != ChatMode.SERVER) colors.accent else colors.textTertiary,
                                     fontSize = 11.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -428,8 +454,8 @@ fun OpenJarvisShell(viewModel: OpenJarvisViewModel) {
                             }
                         }
 
-                        // System panel toggle on Chat screen
-                        if (currentRoute == AppRoute.CHAT) {
+                        // System panel toggle on Chat screen (remote server mode only)
+                        if (currentRoute == AppRoute.CHAT && state.localAi.chatMode == ChatMode.SERVER) {
                             IconButton(onClick = { viewModel.setSystemPanelSheetOpen(!state.systemPanelSheetOpen) }) {
                                 Icon(
                                     Icons.Outlined.Tune,
@@ -440,8 +466,8 @@ fun OpenJarvisShell(viewModel: OpenJarvisViewModel) {
                         }
                     }
 
-                    // Backend unreachable banner
-                    if (state.apiReachable == false) {
+                    // Backend unreachable banner (not relevant in offline on-device mode)
+                    if (state.apiReachable == false && state.localAi.chatMode == ChatMode.SERVER) {
                         OfflineBanner(
                             apiUrl = state.settings.apiUrl,
                             onChangeUrl = { currentRoute = AppRoute.SETTINGS },
@@ -459,6 +485,8 @@ fun OpenJarvisShell(viewModel: OpenJarvisViewModel) {
                                     currentRoute = AppRoute.DATA_SOURCES
                                 },
                             )
+                            AppRoute.LOCAL_AI -> LocalAiScreen(state = state, viewModel = viewModel)
+                            AppRoute.GMAIL -> GoogleGmailScreen(state = state, viewModel = viewModel)
                             AppRoute.DASHBOARD -> DashboardScreen(state = state, viewModel = viewModel)
                             AppRoute.DATA_SOURCES -> DataSourcesScreen(
                                 state = state,

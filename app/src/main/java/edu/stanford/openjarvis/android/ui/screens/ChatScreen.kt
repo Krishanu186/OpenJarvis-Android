@@ -234,37 +234,76 @@ fun ChatScreen(
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    // Deep Research chip row
+                    // Runtime mode + Deep Research chip row
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        val modeLabel = when (state.localAi.chatMode) {
+                            edu.stanford.openjarvis.android.data.model.ChatMode.LOCAL_DEVICE -> "On-Device"
+                            edu.stanford.openjarvis.android.data.model.ChatMode.LOCAL_TERMUX -> "Termux"
+                            edu.stanford.openjarvis.android.data.model.ChatMode.SERVER -> "Remote"
+                        }
+                        val isOfflineMode = state.localAi.chatMode != edu.stanford.openjarvis.android.data.model.ChatMode.SERVER
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50))
-                                .background(if (state.deepResearch) colors.accentSubtle else Color.Transparent)
-                                .border(1.dp, if (state.deepResearch) colors.accent else colors.border, RoundedCornerShape(50))
+                                .background(if (isOfflineMode) colors.successSubtle else colors.bgSecondary)
+                                .border(1.dp, if (isOfflineMode) colors.success else colors.border, RoundedCornerShape(50))
                                 .clickable(enabled = !state.streamState.isStreaming) {
-                                    viewModel.setDeepResearch(!state.deepResearch)
+                                    val next = when (state.localAi.chatMode) {
+                                        edu.stanford.openjarvis.android.data.model.ChatMode.SERVER -> edu.stanford.openjarvis.android.data.model.ChatMode.LOCAL_DEVICE
+                                        edu.stanford.openjarvis.android.data.model.ChatMode.LOCAL_DEVICE -> edu.stanford.openjarvis.android.data.model.ChatMode.LOCAL_TERMUX
+                                        edu.stanford.openjarvis.android.data.model.ChatMode.LOCAL_TERMUX -> edu.stanford.openjarvis.android.data.model.ChatMode.SERVER
+                                    }
+                                    viewModel.setChatMode(next)
                                 }
                                 .padding(horizontal = 11.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
-                            Icon(
-                                Icons.Outlined.Search,
-                                contentDescription = null,
-                                tint = if (state.deepResearch) colors.accent else colors.textTertiary,
-                                modifier = Modifier.size(13.dp),
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isOfflineMode) colors.success else colors.accent),
                             )
                             Text(
-                                "Deep Research",
+                                modeLabel,
                                 fontSize = 12.sp,
-                                color = if (state.deepResearch) colors.accent else colors.textTertiary,
-                                fontWeight = if (state.deepResearch) FontWeight.Medium else FontWeight.Normal,
+                                color = if (isOfflineMode) colors.success else colors.textSecondary,
+                                fontWeight = FontWeight.Medium,
                             )
                         }
-                        if (state.deepResearch && state.corpusSyncing && state.corpusItemsSynced > 0) {
+
+                        if (!isOfflineMode) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(if (state.deepResearch) colors.accentSubtle else Color.Transparent)
+                                    .border(1.dp, if (state.deepResearch) colors.accent else colors.border, RoundedCornerShape(50))
+                                    .clickable(enabled = !state.streamState.isStreaming) {
+                                        viewModel.setDeepResearch(!state.deepResearch)
+                                    }
+                                    .padding(horizontal = 11.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    Icons.Outlined.Search,
+                                    contentDescription = null,
+                                    tint = if (state.deepResearch) colors.accent else colors.textTertiary,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    "Deep Research",
+                                    fontSize = 12.sp,
+                                    color = if (state.deepResearch) colors.accent else colors.textTertiary,
+                                    fontWeight = if (state.deepResearch) FontWeight.Medium else FontWeight.Normal,
+                                )
+                            }
+                        }
+                        if (state.deepResearch && !isOfflineMode && state.corpusSyncing && state.corpusItemsSynced > 0) {
                             Text(
                                 "Searching ${state.corpusItemsSynced} items…",
                                 color = colors.textTertiary,

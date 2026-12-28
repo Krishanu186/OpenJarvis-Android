@@ -93,12 +93,62 @@ jarvis serve --host 0.0.0.0 --port 8000
 
 ---
 
+## Phase 8 — Google Account & Gmail Integration
+
+Open **Google & Gmail** in the navigation drawer to connect your existing Google account using official **OAuth 2.0 Authorization Code + PKCE (RFC 8252 loopback)**.
+
+### Security & Scopes
+- Never asks for or stores your Google password inside the app.
+- Uses a system browser login with CSRF `state` verification and `S256` PKCE challenge.
+- Requests minimal scopes only: `openid email profile https://www.googleapis.com/auth/gmail.modify`.
+- Stores OAuth tokens encrypted at rest via Android Keystore (`AES/GCM/NoPadding`) in `SecureTokenStore`.
+- Supports one-tap **Reconnect** and **Disconnect** (revokes token via `https://oauth2.googleapis.com/revoke` and clears local encrypted storage).
+
+### Gmail Features
+- View **Inbox** and **Sent** messages
+- Read full email threads (plain-text & HTML-stripped fallback, attachment list)
+- Search emails via Gmail query syntax
+- Compose new emails & reply with proper `threadId`, `In-Reply-To`, and `References` headers
+- Star/unstar, mark read/unread, archive, and move to trash
+
+### Google Subscription & Billing Breakdown (Verified Dec 2026)
+- **Gmail API**: **Free** for personal Google accounts within standard quotas — no billing account or paid subscription required (create a free OAuth 2.0 Client ID in Google Cloud Console).
+- **Consumer Google AI Subscriptions vs. API Access**:
+  - **Google AI Plus**: Does not include Gemini API credits.
+  - **Google AI Pro ($19.99/mo)** / **Ultra 5x ($99.99/mo)** / **Ultra 20x ($199.99/mo)**: Consumer app quotas are not directly exposed to third-party OAuth apps; however, they include monthly **Gemini Developer API credits** (Pro: **$10/mo**, Ultra 5x: **$40/mo**, Ultra 20x: **$100/mo**, valid 12 months), which must be manually claimed in Google AI Studio (requires a primary personal `@gmail.com` account and typically an initial **$5 Prepay billing deposit**).
+  - **Gemini API Free Tier**: Available separately in Google AI Studio.
+- OpenJarvis Android **never** creates paid subscriptions or triggers billing automatically.
+
+---
+
+## Phase 9 — On-Device Local LLM (`llama.cpp` v1.2.0 ARM64)
+
+### Root Cause Diagnosis
+Previously, OpenJarvis Android only sent `POST /v1/models/pull` requests to a remote OpenJarvis/Ollama host server. It had **no** on-device GGUF downloader, **no** `.gguf` importer, **no** integrity verifier, and **no** bundled `llama.cpp` Android native runtime — which caused local LLM installation to fail offline.
+
+### Embedded ARM64 Runtime & Model Support
+- **Native Runtime**: `app/src/main/cpp/openjarvis_llama.cpp` compiled against `ggml-org/llama.cpp` tag **`v1.2.0`** via Android NDK `27.2.12479018` + CMake `3.22.1` into `lib/arm64-v8a/libopenjarvis_llama.so`.
+  - Uses `LLAMA_LOAD_MODE_MMAP` for RAM-efficient loading (verified on 8 GB RAM / 256 GB / Android 16 ARM64 devices such as Vivo V80 5G).
+  - True UTF-8 `jbyteArray` → `String` token streaming (safe for emojis under CheckJNI), `abort_callback` instant cancellation, rolling stop-string detection (`<|im_end|>`, `<|endoftext|>`), and `llama_memory_clear` between turns.
+- **Verified Model Spec**: `Qwen/Qwen2.5-0.5B-Instruct-GGUF` (`qwen2.5-0.5b-instruct-q4_k_m.gguf`)
+  - URL: `https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf`
+  - Exact size: **491,400,032 bytes** (~468.6 MiB)
+  - SHA-256: `74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db`
+- **Resumable Download & SAF Import**: Supports HTTP `Range` pause/resume with free-space checks, binary GGUF header validation (`GGUF` magic, version 1–3, tensor/KV counts), SHA-256 verification, and **Import `.gguf`** to reuse an existing model from Downloads or Termux shared storage without re-downloading.
+- **Optional Termux Bridge**: Can also stream from a local Termux `llama-server` (`http://127.0.0.1:8080/v1/chat/completions`).
+- **Strict Offline Guarantee**: When **On-Device** or **Termux** mode is selected, OpenJarvis Android **never** silently falls back to cloud or remote server AI on error; exact diagnostics are shown in the UI.
+
+---
+
 ## Build, Test & Release
 
 ### Prerequisites
 - JDK 17+
 - Android SDK Platform 35 (`compileSdk = 35`, `minSdk = 26`, `targetSdk = 35`)
 - Gradle 8.8+ (or Android Studio)
+- *(Optional for embedded ARM64 runtime)* Android NDK `27.2.12479018`, CMake `3.22.1`, and `ggml-org/llama.cpp` `v1.2.0` cloned at `third_party/llama.cpp`
+
+> When `third_party/llama.cpp/CMakeLists.txt` is present (as in GitHub Actions CI), Gradle automatically compiles and bundles `lib/arm64-v8a/libopenjarvis_llama.so`. Local JVM/Compose builds without NDK still succeed cleanly.
 
 ### Run Unit Tests
 ```bash
@@ -107,6 +157,9 @@ gradle testDebugUnitTest
 
 ### Build Debug APK
 ```bash
+# Optional: include embedded ARM64 llama.cpp runtime
+git clone --depth 1 --branch v1.2.0 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp
+
 gradle assembleDebug
 # Output: app/build/outputs/apk/debug/app-debug.apk
 ```

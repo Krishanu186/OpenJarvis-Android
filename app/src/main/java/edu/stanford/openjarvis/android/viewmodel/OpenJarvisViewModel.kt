@@ -48,10 +48,18 @@ import edu.stanford.openjarvis.android.data.model.ToolCallInfo
 import edu.stanford.openjarvis.android.data.model.ToolInfo
 import edu.stanford.openjarvis.android.data.model.TraceSummary
 import edu.stanford.openjarvis.android.data.model.TtsHealth
+import edu.stanford.openjarvis.android.data.model.ChatMode
+import edu.stanford.openjarvis.android.data.model.GmailMessageDetail
+import edu.stanford.openjarvis.android.data.model.GmailMessageSummary
+import edu.stanford.openjarvis.android.data.model.GoogleTokenBundle
+import edu.stanford.openjarvis.android.data.model.LocalAiUiState
+import edu.stanford.openjarvis.android.data.model.LocalModelInstallStatus
+import edu.stanford.openjarvis.android.data.model.LocalRuntimeState
 import edu.stanford.openjarvis.android.data.remote.ApiHttpException
 import edu.stanford.openjarvis.android.util.AudioPlayerHelper
 import edu.stanford.openjarvis.android.util.AudioRecorderHelper
 import edu.stanford.openjarvis.android.util.OpenJarvisUtils
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -145,6 +153,20 @@ data class MainUiState(
     // Logs
     val logEntries: List<LogEntry> = emptyList(),
 
+    // Google Account & Gmail (Phase 8)
+    val googleAccount: GoogleTokenBundle = GoogleTokenBundle(),
+    val googleSigningIn: Boolean = false,
+    val gmailMessages: List<GmailMessageSummary> = emptyList(),
+    val selectedGmailMessage: GmailMessageDetail? = null,
+    val gmailLoading: Boolean = false,
+    val gmailSending: Boolean = false,
+    val gmailError: String? = null,
+    val gmailCurrentLabel: String = "INBOX",
+    val gmailCurrentQuery: String = "",
+
+    // Local LLM (Phase 9)
+    val localAi: LocalAiUiState = LocalAiUiState(),
+
     // UI overlays
     val modelPickerOpen: Boolean = false,
     val systemPanelSheetOpen: Boolean = false,
@@ -172,6 +194,10 @@ class OpenJarvisViewModel(application: Application) : AndroidViewModel(applicati
     private val app = application as OpenJarvisApp
     private val repo = app.repository
     private val api = repo.api
+    private val googleAuth = app.googleAuth
+    private val gmailClient = app.gmailClient
+    private val localModelManager = app.localModelManager
+    private val localLlama = app.localLlamaRuntime
 
     private val audioRecorder = AudioRecorderHelper(application)
     private val audioPlayer = AudioPlayerHelper(application)
@@ -187,12 +213,15 @@ class OpenJarvisViewModel(application: Application) : AndroidViewModel(applicati
     private var agentEventsJob: Job? = null
     private var corpusPollJob: Job? = null
     private var timerJob: Job? = null
+    private var modelDownloadJob: Job? = null
 
     init {
         viewModelScope.launch {
             val initialSettings = repo.settingsFlow.first()
             applySettingsToApp(initialSettings)
-            _uiState.update { it.copy(settings = initialSettings) }
+            val savedGoogle = googleAuth.currentBundle()
+            _uiState.update { it.copy(settings = initialSettings, googleAccount = savedGoogle) }
+            refreshLocalAiStatus()
 
             // Observe settings changes
             launch {
@@ -505,6 +534,7 @@ class OpenJarvisViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun stopStreaming() {
+        localLlama.stopGeneration()
         streamJob?.cancel()
         streamJob = null
         timerJob?.cancel()
@@ -517,9 +547,18 @@ class OpenJarvisViewModel(application: Application) : AndroidViewModel(applicati
         val currentState = _uiState.value
         if (content.isEmpty() || currentState.streamState.isStreaming) return
 
-        val isResearch = currentState.deepResearch
-        val model = currentState.selectedModel.ifBlank { currentState.serverInfo?.model.orEmpty() }
-        if (!isResearch && model.isBlank()) {
+        val chatMode = currentState.localAi.chatMode
+        val isResearch = currentState.deepResearch && chatMode == ChatMode.SERVER
+        val model = when (chatMode) {
+            ChatMode.LOCAL_DEVICE -> currentState.localAi.selectedSpec.filename
+            ChatMode.LOCAL_TERMUX -> "termux-llama-server"
+            ChatMode.SERVER -> currentState.selectedModel.ifBlank { currentState.serverInfo?.model.orEmpty() }
+        }
+        if (chatMode == ChatMode.LOCAL_DEVICE && currentState.localAi.runtimeState != LocalRuntimeState.LOADED) {
+            emitToast("Local model is not loaded. Open Local AI to load ${currentState.localAi.selectedSpec.displayName}.")
+            return
+        }
+        if (chatMode == ChatMode.SERVER && !isResearch && model.isBlank()) {
             emitToast("Pick a model first")
             _uiState.update { it.copy(modelPickerOpen = true) }
             return
@@ -572,7 +611,12 @@ class OpenJarvisViewModel(application: Application) : AndroidViewModel(applicati
                 streamState = StreamState(
                     conversationId = convId,
                     isStreaming = true,
-                    phase = if (isResearch) "Researching..." else "Generating...",
+                    phase = when {
+                        chatMode == ChatMode.LOCAL_DEVICE -> "Running offline on device..."
+                        chatMode == ChatMode.LOCAL_TERMUX -> "Running on Termux..."
+                        isResearch -> "Researching..."
+                        else -> "Generating..."
+                    },
                     elapsedMs = 0L,
                 )
             )
@@ -580,7 +624,7 @@ class OpenJarvisViewModel(application: Application) : AndroidViewModel(applicati
         addLog(
             "info",
             "chat",
-            if (isResearch) "Research: \"${content.take(80)}\"" else "Request: \"${content.take(80)}\" → $model",
+            if (isResearch) "Research: \"${content.take(80)}\"" else "[$chatMode] Request: \"${content.take(80)}\" → $model",
         )
 
         timerJob?.cancel()
@@ -633,7 +677,36 @@ class OpenJarvisViewModel(application: Application) : AndroidViewModel(applicati
             }
 
             try {
-                if (isResearch) {
+                if (chatMode == ChatMode.LOCAL_DEVICE) {
+                    routedEngine = "llama.cpp-local"
+                    _uiState.update { it.copy(localAi = it.localAi.copy(runtimeState = LocalRuntimeState.GENERATING)) }
+                    localLlama.generateChatStream(
+                        messages = apiHistory,
+                        maxTokens = currentState.settings.maxTokens.coerceIn(64, 1024),
+                        temperature = currentState.localAi.temperature,
+                    ).collect { token ->
+                        if (ttftMs == null) ttftMs = (System.currentTimeMillis() - startTime).toDouble()
+                        accumulated += token
+                        _uiState.update { it.copy(streamState = it.streamState.copy(content = accumulated, phase = "")) }
+                        flushAssistant()
+                    }
+                    _uiState.update {
+                        it.copy(localAi = it.localAi.copy(runtimeState = if (localLlama.isModelLoaded()) LocalRuntimeState.LOADED else LocalRuntimeState.UNLOADED))
+                    }
+                } else if (chatMode == ChatMode.LOCAL_TERMUX) {
+                    routedEngine = "termux-llama-server"
+                    localLlama.streamTermuxServer(
+                        baseUrl = currentState.localAi.termuxServerUrl,
+                        messages = apiHistory,
+                        maxTokens = currentState.settings.maxTokens.coerceIn(64, 2048),
+                        temperature = currentState.localAi.temperature,
+                    ).collect { token ->
+                        if (ttftMs == null) ttftMs = (System.currentTimeMillis() - startTime).toDouble()
+                        accumulated += token
+                        _uiState.update { it.copy(streamState = it.streamState.copy(content = accumulated, phase = "")) }
+                        flushAssistant()
+                    }
+                } else if (isResearch) {
                     api.streamResearch(content, model.takeIf { it.isNotBlank() }).collect { ev ->
                         when (ev) {
                             is ResearchStreamEvent.SearchCall -> {
@@ -1456,8 +1529,474 @@ class OpenJarvisViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    // ── Phase 8: Google Account & Gmail API ───────────────────────────────
+
+    fun signInWithGoogle(clientId: String, optionalClientSecret: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(googleSigningIn = true, gmailError = null) }
+            runCatching { googleAuth.signInWithGoogle(clientId, optionalClientSecret) }
+                .onSuccess { bundle ->
+                    _uiState.update { it.copy(googleAccount = bundle, googleSigningIn = false, gmailError = null) }
+                    addLog("info", "server", "Connected Google account: ${bundle.email}")
+                    emitToast("Connected ${bundle.email}")
+                    loadGmailMessages("INBOX", "")
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Google sign-in failed"
+                    _uiState.update { it.copy(googleSigningIn = false, gmailError = msg) }
+                    addLog("error", "server", "Google sign-in failed: $msg")
+                }
+        }
+    }
+
+    fun cancelGoogleSignIn() {
+        googleAuth.cancelPendingSignIn()
+        _uiState.update { it.copy(googleSigningIn = false) }
+    }
+
+    fun disconnectGoogle() {
+        viewModelScope.launch {
+            googleAuth.disconnect()
+            _uiState.update {
+                it.copy(
+                    googleAccount = GoogleTokenBundle(),
+                    gmailMessages = emptyList(),
+                    selectedGmailMessage = null,
+                    gmailError = null,
+                )
+            }
+            addLog("info", "server", "Disconnected Google account and revoked token")
+            emitToast("Google account disconnected")
+        }
+    }
+
+    fun loadGmailMessages(labelId: String = _uiState.value.gmailCurrentLabel, query: String = _uiState.value.gmailCurrentQuery) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(gmailLoading = true, gmailError = null, gmailCurrentLabel = labelId, gmailCurrentQuery = query)
+            }
+            runCatching { gmailClient.listMessages(labelId = labelId, query = query) }
+                .onSuccess { msgs -> _uiState.update { it.copy(gmailMessages = msgs, gmailLoading = false) } }
+                .onFailure { err ->
+                    val msg = err.message ?: "Failed to load Gmail messages"
+                    _uiState.update { it.copy(gmailLoading = false, gmailError = msg) }
+                }
+        }
+    }
+
+    fun openGmailMessage(messageId: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(gmailLoading = true, gmailError = null) }
+            runCatching { gmailClient.getMessageDetail(messageId) }
+                .onSuccess { detail -> _uiState.update { it.copy(selectedGmailMessage = detail, gmailLoading = false) } }
+                .onFailure { err -> _uiState.update { it.copy(gmailLoading = false, gmailError = err.message) } }
+        }
+    }
+
+    fun closeGmailMessage() {
+        _uiState.update { it.copy(selectedGmailMessage = null) }
+    }
+
+    fun sendGmailMessage(
+        to: String,
+        subject: String,
+        body: String,
+        replyTarget: GmailMessageDetail? = null,
+        onDone: (Boolean) -> Unit,
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(gmailSending = true, gmailError = null) }
+            val refs = buildString {
+                if (!replyTarget?.referencesHeader.isNullOrBlank()) append(replyTarget!!.referencesHeader).append(" ")
+                if (!replyTarget?.messageIdHeader.isNullOrBlank()) append(replyTarget!!.messageIdHeader)
+            }.trim().ifBlank { null }
+            runCatching {
+                gmailClient.sendMessage(
+                    to = to,
+                    subject = subject,
+                    bodyText = body,
+                    threadId = replyTarget?.threadId,
+                    inReplyTo = replyTarget?.messageIdHeader?.ifBlank { null },
+                    references = refs,
+                )
+            }.onSuccess {
+                _uiState.update { it.copy(gmailSending = false) }
+                emitToast(if (replyTarget != null) "Reply sent" else "Email sent")
+                loadGmailMessages()
+                onDone(true)
+            }.onFailure { err ->
+                val msg = err.message ?: "Failed to send email"
+                _uiState.update { it.copy(gmailSending = false, gmailError = msg) }
+                emitToast(msg)
+                onDone(false)
+            }
+        }
+    }
+
+    fun toggleGmailStar(messageId: String, currentlyStarred: Boolean) {
+        viewModelScope.launch {
+            val add = if (currentlyStarred) emptyList() else listOf("STARRED")
+            val remove = if (currentlyStarred) listOf("STARRED") else emptyList()
+            runCatching { gmailClient.modifyLabels(messageId, add, remove) }
+                .onSuccess {
+                    _uiState.update { s ->
+                        s.copy(
+                            gmailMessages = s.gmailMessages.map {
+                                if (it.id == messageId) it.copy(isStarred = !currentlyStarred) else it
+                            },
+                            selectedGmailMessage = s.selectedGmailMessage?.let { d ->
+                                if (d.id == messageId) d.copy(isStarred = !currentlyStarred) else d
+                            },
+                        )
+                    }
+                }
+                .onFailure { err -> emitToast(err.message ?: "Failed to update star") }
+        }
+    }
+
+    fun toggleGmailRead(messageId: String, currentlyUnread: Boolean) {
+        viewModelScope.launch {
+            val add = if (currentlyUnread) emptyList() else listOf("UNREAD")
+            val remove = if (currentlyUnread) listOf("UNREAD") else emptyList()
+            runCatching { gmailClient.modifyLabels(messageId, add, remove) }
+                .onSuccess {
+                    _uiState.update { s ->
+                        s.copy(
+                            gmailMessages = s.gmailMessages.map {
+                                if (it.id == messageId) it.copy(isUnread = !currentlyUnread) else it
+                            },
+                            selectedGmailMessage = s.selectedGmailMessage?.let { d ->
+                                if (d.id == messageId) d.copy(isUnread = !currentlyUnread) else d
+                            },
+                        )
+                    }
+                }
+                .onFailure { err -> emitToast(err.message ?: "Failed to update read status") }
+        }
+    }
+
+    fun archiveGmailMessage(messageId: String) {
+        viewModelScope.launch {
+            runCatching { gmailClient.modifyLabels(messageId, emptyList(), listOf("INBOX")) }
+                .onSuccess {
+                    _uiState.update { s ->
+                        s.copy(
+                            gmailMessages = s.gmailMessages.filterNot { it.id == messageId },
+                            selectedGmailMessage = if (s.selectedGmailMessage?.id == messageId) null else s.selectedGmailMessage,
+                        )
+                    }
+                    emitToast("Archived email")
+                }
+                .onFailure { err -> emitToast(err.message ?: "Archive failed") }
+        }
+    }
+
+    fun trashGmailMessage(messageId: String) {
+        viewModelScope.launch {
+            runCatching { gmailClient.trashMessage(messageId) }
+                .onSuccess {
+                    _uiState.update { s ->
+                        s.copy(
+                            gmailMessages = s.gmailMessages.filterNot { it.id == messageId },
+                            selectedGmailMessage = if (s.selectedGmailMessage?.id == messageId) null else s.selectedGmailMessage,
+                        )
+                    }
+                    emitToast("Moved email to Trash")
+                }
+                .onFailure { err -> emitToast(err.message ?: "Trash failed") }
+        }
+    }
+
+    // ── Phase 9: Local LLM (GGUF + llama.cpp + Termux Bridge) ─────────────
+
+    private fun activeLocalModelFile(): File {
+        val local = _uiState.value.localAi
+        return local.customModelPath?.let { File(it) } ?: localModelManager.modelFile(local.selectedSpec)
+    }
+
+    fun refreshLocalAiStatus() {
+        val caps = localModelManager.inspectDeviceCapabilities()
+        val local = _uiState.value.localAi
+        val file = activeLocalModelFile()
+        val part = localModelManager.partialFile(local.selectedSpec)
+        val status = when {
+            local.installStatus == LocalModelInstallStatus.DOWNLOADING -> LocalModelInstallStatus.DOWNLOADING
+            local.installStatus == LocalModelInstallStatus.VERIFYING -> LocalModelInstallStatus.VERIFYING
+            file.exists() && local.verification?.valid == true -> LocalModelInstallStatus.INSTALLED_VERIFIED
+            file.exists() -> LocalModelInstallStatus.DOWNLOADED_UNVERIFIED
+            else -> LocalModelInstallStatus.NOT_DOWNLOADED
+        }
+        val bytes = when {
+            file.exists() -> file.length()
+            part.exists() -> part.length()
+            else -> 0L
+        }
+        val runtime = when {
+            !localLlama.isNativeAvailable -> LocalRuntimeState.NATIVE_UNAVAILABLE
+            localLlama.isModelLoaded() -> LocalRuntimeState.LOADED
+            local.runtimeState == LocalRuntimeState.LOADING -> LocalRuntimeState.LOADING
+            else -> LocalRuntimeState.UNLOADED
+        }
+        _uiState.update {
+            it.copy(
+                localAi = it.localAi.copy(
+                    capabilities = caps,
+                    nativeLibraryLoaded = localLlama.isNativeAvailable,
+                    nativeLibraryMessage = localLlama.nativeLoadMessage,
+                    nativeSystemInfo = localLlama.systemInfo(),
+                    installStatus = status,
+                    runtimeState = runtime,
+                    downloadedBytes = bytes,
+                    totalBytes = if (file.exists()) maxOf(file.length(), it.localAi.selectedSpec.expectedSizeBytes) else it.localAi.selectedSpec.expectedSizeBytes,
+                )
+            )
+        }
+    }
+
+    fun setChatMode(mode: ChatMode) {
+        _uiState.update { it.copy(localAi = it.localAi.copy(chatMode = mode)) }
+        addLog("info", "model", "Switched chat runtime to $mode")
+    }
+
+    fun updateLocalRuntimeConfig(contextSize: Int, cpuThreads: Int, temperature: Float) {
+        _uiState.update {
+            it.copy(localAi = it.localAi.copy(contextSize = contextSize, cpuThreads = cpuThreads, temperature = temperature))
+        }
+    }
+
+    fun downloadLocalModel() {
+        val spec = _uiState.value.localAi.selectedSpec
+        modelDownloadJob?.cancel()
+        modelDownloadJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    localAi = it.localAi.copy(
+                        installStatus = LocalModelInstallStatus.DOWNLOADING,
+                        errorDetail = null,
+                        customModelPath = null,
+                    )
+                )
+            }
+            addLog("info", "model", "Downloading ${spec.filename} from Hugging Face…")
+            runCatching {
+                localModelManager.downloadModel(spec) { p ->
+                    _uiState.update {
+                        it.copy(
+                            localAi = it.localAi.copy(
+                                downloadedBytes = p.downloadedBytes,
+                                totalBytes = p.totalBytes,
+                                downloadSpeedMbps = p.speedMbps,
+                            )
+                        )
+                    }
+                }
+            }.onSuccess { file ->
+                addLog("info", "model", "Downloaded ${file.name} (${file.length()} bytes). Verifying integrity…")
+                _uiState.update {
+                    it.copy(
+                        localAi = it.localAi.copy(
+                            installStatus = LocalModelInstallStatus.DOWNLOADED_UNVERIFIED,
+                            downloadedBytes = file.length(),
+                            totalBytes = file.length(),
+                            downloadSpeedMbps = 0.0,
+                        )
+                    )
+                }
+                verifyAndInstallLocalModel()
+            }.onFailure { err ->
+                val msg = err.message ?: "Model download failed"
+                addLog("error", "model", "Local model download failed: $msg")
+                _uiState.update {
+                    it.copy(
+                        localAi = it.localAi.copy(
+                            installStatus = LocalModelInstallStatus.ERROR,
+                            downloadSpeedMbps = 0.0,
+                            errorDetail = msg,
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelModelDownload() {
+        modelDownloadJob?.cancel()
+        modelDownloadJob = null
+        refreshLocalAiStatus()
+        emitToast("Download paused — tap Resume anytime")
+    }
+
+    fun importLocalGguf(context: Context, uri: Uri) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(localAi = it.localAi.copy(installStatus = LocalModelInstallStatus.DOWNLOADING, errorDetail = null)) }
+            runCatching {
+                localModelManager.importGgufFromUri(uri) { p ->
+                    _uiState.update {
+                        it.copy(localAi = it.localAi.copy(downloadedBytes = p.downloadedBytes, totalBytes = p.totalBytes))
+                    }
+                }
+            }.onSuccess { file ->
+                _uiState.update {
+                    it.copy(
+                        localAi = it.localAi.copy(
+                            customModelPath = file.absolutePath,
+                            installStatus = LocalModelInstallStatus.DOWNLOADED_UNVERIFIED,
+                            downloadedBytes = file.length(),
+                            totalBytes = file.length(),
+                        )
+                    )
+                }
+                emitToast("Imported ${file.name}")
+                verifyAndInstallLocalModel()
+            }.onFailure { err ->
+                val msg = err.message ?: "Failed to import .gguf file"
+                _uiState.update {
+                    it.copy(localAi = it.localAi.copy(installStatus = LocalModelInstallStatus.ERROR, errorDetail = msg))
+                }
+            }
+        }
+    }
+
+    fun verifyAndInstallLocalModel() {
+        val local = _uiState.value.localAi
+        val file = activeLocalModelFile()
+        val isCatalogFile = local.customModelPath == null
+        viewModelScope.launch {
+            _uiState.update { it.copy(localAi = it.localAi.copy(installStatus = LocalModelInstallStatus.VERIFYING, errorDetail = null)) }
+            val result = localModelManager.verifyGgufFile(
+                file = file,
+                expectedSha256 = if (isCatalogFile) local.selectedSpec.expectedSha256 else null,
+                expectedSizeBytes = if (isCatalogFile) local.selectedSpec.expectedSizeBytes else null,
+                verifyChecksum = isCatalogFile,
+            )
+            _uiState.update {
+                it.copy(
+                    localAi = it.localAi.copy(
+                        verification = result,
+                        installStatus = if (result.valid) LocalModelInstallStatus.INSTALLED_VERIFIED else LocalModelInstallStatus.ERROR,
+                        errorDetail = result.error,
+                    )
+                )
+            }
+            if (result.valid) {
+                addLog("info", "model", "Verified GGUF v${result.ggufVersion}: ${file.name}")
+                emitToast("Model verified & installed")
+            } else {
+                addLog("error", "model", "Model verification failed: ${result.error}")
+            }
+        }
+    }
+
+    fun loadLocalModel() {
+        val local = _uiState.value.localAi
+        val file = activeLocalModelFile()
+        viewModelScope.launch {
+            _uiState.update { it.copy(localAi = it.localAi.copy(runtimeState = LocalRuntimeState.LOADING, errorDetail = null)) }
+            val res = localLlama.loadModel(file, local.contextSize, local.cpuThreads)
+            res.onSuccess {
+                _uiState.update {
+                    it.copy(localAi = it.localAi.copy(runtimeState = LocalRuntimeState.LOADED, chatMode = ChatMode.LOCAL_DEVICE, errorDetail = null))
+                }
+                addLog("info", "model", "Loaded local model ${file.name} (ctx=${local.contextSize}, threads=${local.cpuThreads})")
+                emitToast("Local model loaded — ready offline!")
+            }.onFailure { err ->
+                val msg = err.message ?: "Failed to load local model"
+                _uiState.update {
+                    it.copy(
+                        localAi = it.localAi.copy(
+                            runtimeState = if (!localLlama.isNativeAvailable) LocalRuntimeState.NATIVE_UNAVAILABLE else LocalRuntimeState.ERROR,
+                            errorDetail = msg,
+                        )
+                    )
+                }
+                addLog("error", "model", "Local model load failed: $msg")
+            }
+        }
+    }
+
+    fun unloadLocalModel() {
+        viewModelScope.launch {
+            localLlama.unloadModel()
+            _uiState.update {
+                it.copy(
+                    localAi = it.localAi.copy(
+                        runtimeState = if (localLlama.isNativeAvailable) LocalRuntimeState.UNLOADED else LocalRuntimeState.NATIVE_UNAVAILABLE,
+                    )
+                )
+            }
+            addLog("info", "model", "Unloaded local model")
+            emitToast("Local model unloaded")
+        }
+    }
+
+    fun deleteLocalModel() {
+        viewModelScope.launch {
+            localLlama.unloadModel()
+            localModelManager.deleteModel(activeLocalModelFile())
+            _uiState.update {
+                it.copy(
+                    localAi = it.localAi.copy(
+                        customModelPath = null,
+                        installStatus = LocalModelInstallStatus.NOT_DOWNLOADED,
+                        runtimeState = if (localLlama.isNativeAvailable) LocalRuntimeState.UNLOADED else LocalRuntimeState.NATIVE_UNAVAILABLE,
+                        downloadedBytes = 0L,
+                        verification = null,
+                        errorDetail = null,
+                        testPromptOutput = "",
+                    )
+                )
+            }
+            refreshLocalAiStatus()
+            emitToast("Deleted local model")
+        }
+    }
+
+    fun runLocalTestPrompt(prompt: String) {
+        val local = _uiState.value.localAi
+        viewModelScope.launch {
+            _uiState.update { it.copy(localAi = it.localAi.copy(isRunningTest = true, testPromptOutput = "", errorDetail = null)) }
+            var out = ""
+            try {
+                val flow = if (local.chatMode == ChatMode.LOCAL_TERMUX) {
+                    localLlama.streamTermuxServer(local.termuxServerUrl, listOf("user" to prompt), maxTokens = 160, temperature = local.temperature)
+                } else {
+                    localLlama.generateChatStream(listOf("user" to prompt), maxTokens = 160, temperature = local.temperature)
+                }
+                flow.collect { tok ->
+                    out += tok
+                    _uiState.update { it.copy(localAi = it.localAi.copy(testPromptOutput = out)) }
+                }
+                addLog("info", "model", "Offline test prompt completed (${out.length} chars)")
+            } catch (e: Exception) {
+                _uiState.update { it.copy(localAi = it.localAi.copy(errorDetail = e.message ?: "Test prompt failed")) }
+            } finally {
+                _uiState.update { it.copy(localAi = it.localAi.copy(isRunningTest = false)) }
+            }
+        }
+    }
+
+    fun checkTermuxServer(url: String) {
+        val normalized = OpenJarvisUtils.normalizeBaseUrl(url)
+        viewModelScope.launch {
+            val ok = localLlama.checkTermuxServerHealth(normalized)
+            _uiState.update {
+                it.copy(
+                    localAi = it.localAi.copy(
+                        termuxServerUrl = normalized,
+                        termuxReachable = ok,
+                        errorDetail = if (ok) null else "Cannot reach Termux llama-server at $normalized",
+                    )
+                )
+            }
+            emitToast(if (ok) "Termux llama-server is online!" else "Termux server unreachable")
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
+        googleAuth.cancelPendingSignIn()
+        localLlama.stopGeneration()
+        modelDownloadJob?.cancel()
         audioRecorder.cancel()
         audioPlayer.stop()
         streamJob?.cancel()
